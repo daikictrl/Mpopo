@@ -10,8 +10,10 @@ import CalibrationPanel from './components/CalibrationPanel';
 import TelemetryChart from './components/TelemetryChart';
 import SensorGraphs from './components/SensorGraphs';
 import PoolGeometryConfirmation from './components/PoolGeometryConfirmation';
-import { Activity, Droplets, Thermometer, Waves, Settings, Home, History, Calculator, Bot } from 'lucide-react';
+import { Activity, Droplets, Thermometer, Waves, Settings, Home, History, Calculator, Bot, LogOut, Loader2 } from 'lucide-react';
 import { getOrCreateActiveConfig, updateActiveConfig, saveTelemetryReading, saveWaterAnalysis, getPoolHistory } from './services/poolDataService';
+import { supabase } from './lib/supabase';
+import AuthScreen from './components/AuthScreen';
 
 function App() {
   const [activeTab, setActiveTab] = useState('dashboard');
@@ -57,6 +59,8 @@ function App() {
     console.log('Telemetry history length:', telemetryHistory.length);
   }, [telemetryHistory]);
   const [supabaseConnected, setSupabaseConnected] = useState(false);
+  const [session, setSession] = useState(null);
+  const [loadingSession, setLoadingSession] = useState(true);
   const [showGraphs, setShowGraphs] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [poolConfigId, setPoolConfigId] = useState(null);
@@ -159,46 +163,64 @@ function App() {
     });
   }, [telemetry, connectionMode]);
 
+  // Manage Supabase auth session
   useEffect(() => {
-    const initNeon = async () => {
-      if (import.meta.env.VITE_NEON_DATABASE_URL) {
-        try {
-          const activeConfig = await getOrCreateActiveConfig({
-            poolType,
-            volumeInputMode,
-            length,
-            width,
-            depth,
-            poolVolume
-          });
+    supabase.auth.getSession().then(({ data: { session } }) => {
+      setSession(session);
+      setLoadingSession(false);
+    });
+
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+      setSession(session);
+    });
+
+    return () => subscription.unsubscribe();
+  }, []);
+
+  // Initialize pool config from Supabase when user logs in
+  useEffect(() => {
+    if (!session?.user?.id) {
+      setPoolConfigId(null);
+      setSupabaseConnected(false);
+      return;
+    }
+
+    const initSupabaseData = async () => {
+      try {
+        const activeConfig = await getOrCreateActiveConfig({
+          poolType,
+          volumeInputMode,
+          length,
+          width,
+          depth,
+          poolVolume
+        }, session.user.id);
+        
+        if (activeConfig) {
+          setPoolConfigId(activeConfig.id);
+          setSupabaseConnected(true);
           
-          if (activeConfig) {
-            setPoolConfigId(activeConfig.id);
-            setSupabaseConnected(true); // Keep state name for compatibility
-            
-            // Sync local React states with the configuration loaded from Neon
-            setPoolType(activeConfig.pool_type);
-            setVolumeInputMode(activeConfig.volume_input_mode);
-            setLength(parseFloat(activeConfig.length_m) || 8.0);
-            if (activeConfig.width_m) setWidth(parseFloat(activeConfig.width_m) || 4.0);
-            setDepth(parseFloat(activeConfig.depth_m) || 1.5);
-            setPoolVolume(parseFloat(activeConfig.volume_m3) || 30.0);
-            setDirectVolume((parseFloat(activeConfig.volume_m3) || 30.0) * 1000);
-            
-            addSystemLog("Connecté au Cloud Neon. Profil bassin synchronisé.", "info");
-            // Only refresh historical telemetry from Neon when not in simulation mode
-            if (connectionMode !== 'SIMULATOR') {
-              await refreshHistory(activeConfig.id);
-            }
+          // Sync local React states with the configuration loaded from Supabase
+          setPoolType(activeConfig.pool_type);
+          setVolumeInputMode(activeConfig.volume_input_mode);
+          setLength(parseFloat(activeConfig.length_m) || 8.0);
+          if (activeConfig.width_m) setWidth(parseFloat(activeConfig.width_m) || 4.0);
+          setDepth(parseFloat(activeConfig.depth_m) || 1.5);
+          setPoolVolume(parseFloat(activeConfig.volume_m3) || 30.0);
+          setDirectVolume((parseFloat(activeConfig.volume_m3) || 30.0) * 1000);
+          
+          addSystemLog("Connecté au Cloud Supabase. Profil bassin synchronisé.", "info");
+          if (connectionMode !== 'SIMULATOR') {
+            await refreshHistory(activeConfig.id);
           }
-        } catch (err) {
-          console.error("Neon load error:", err);
-          addSystemLog("Erreur de synchronisation Cloud Neon.", "warn");
         }
+      } catch (err) {
+        console.error("Supabase load error:", err);
+        addSystemLog("Erreur de synchronisation Supabase.", "warn");
       }
     };
-    initNeon();
-  }, []);
+    initSupabaseData();
+  }, [session, connectionMode]);
 
   useEffect(() => {
     if (!mqttEnabled) return;
@@ -300,7 +322,7 @@ function App() {
     addSystemLog(`Analyse demandée: ${trigger}`, 'action');
     if (supabaseConnected && poolConfigId) {
       await saveWaterAnalysis(poolConfigId, telemetry, poolVolume, depth, trigger, response);
-      addSystemLog("Analyse enregistrée sur Neon Cloud.", "info");
+      addSystemLog("Analyse enregistrée sur Supabase Cloud.", "info");
       await refreshHistory();
     }
   };
@@ -319,7 +341,7 @@ function App() {
         depth,
         poolVolume
       });
-      addSystemLog("Configuration synchronisée sur Neon Cloud.", "info");
+      addSystemLog("Configuration synchronisée sur Supabase Cloud.", "info");
       await refreshHistory();
     }
   };
@@ -572,6 +594,21 @@ function App() {
     }
   };
 
+  if (loadingSession) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-radial-gradient">
+        <div className="text-white text-sm font-semibold flex items-center gap-2">
+          <Loader2 className="animate-spin text-cyan-400" size={24} />
+          Chargement de la session...
+        </div>
+      </div>
+    );
+  }
+
+  if (!session) {
+    return <AuthScreen />;
+  }
+
   return (
     <div className="app-container">
       <input type="checkbox" id="theme-checkbox" style={{ display: 'none' }} />
@@ -583,8 +620,8 @@ function App() {
           </div>
         </div>
 
-        <nav>
-          <ul className="nav-menu">
+        <nav style={{ flexGrow: 1, display: 'flex', flexDirection: 'column' }}>
+          <ul className="nav-menu" style={{ flexGrow: 1, display: 'flex', flexDirection: 'column', gap: '4px' }}>
             <li className={`nav-item ${activeTab === 'dashboard' ? 'active' : ''}`} onClick={() => setActiveTab('dashboard')}>
               <Home size={20} />
               Tableau de Bord
@@ -605,10 +642,19 @@ function App() {
               <Calculator size={20} />
               Calculateur de Dosage
             </li>
+            <li className="nav-item text-rose-400 hover:bg-rose-500/10 hover:text-rose-300 mt-auto cursor-pointer" onClick={() => supabase.auth.signOut()}>
+              <LogOut size={20} />
+              Déconnexion
+            </li>
           </ul>
         </nav>
 
-        <div className="sidebar-footer">
+        <div className="sidebar-footer" style={{ borderTop: '1px solid rgba(255, 255, 255, 0.06)', paddingTop: '12px' }}>
+          <div className="pb-3 mb-3 text-left" style={{ borderBottom: '1px solid rgba(255, 255, 255, 0.06)' }}>
+            <p className="text-[10px] text-slate-500 font-semibold uppercase tracking-wide">Utilisateur</p>
+            <p className="text-xs font-semibold text-white truncate">{session?.user?.user_metadata?.full_name || 'Utilisateur'}</p>
+            <p className="text-[10px] text-slate-400 truncate">{session?.user?.email}</p>
+          </div>
           <div className="status-badge-connection">
             <div className={`status-dot ${isConnected ? 'online' : 'offline'}`}></div>
             <span>{isConnected ? 'ESP32 Connecté' : 'ESP32 Déconnecté'}</span>

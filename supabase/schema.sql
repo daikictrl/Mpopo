@@ -284,7 +284,6 @@ CREATE POLICY "system_events_insert"
 -- Permissions API REST
 GRANT USAGE ON SCHEMA public TO anon, authenticated;
 GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO anon, authenticated;
-GRANT SELECT ON pool_monitoring_summary TO anon, authenticated;
 
 -- ------------------------------------------------------------
 -- IMPORTANT : activer l'auth anonyme dans Supabase Dashboard
@@ -293,8 +292,9 @@ GRANT SELECT ON pool_monitoring_summary TO anon, authenticated;
 
 -- ------------------------------------------------------------
 -- Vue de suivi consolidé (dashboard Supabase / rapports)
--- ------------------------------------------------------------
-CREATE OR REPLACE VIEW pool_monitoring_summary AS
+DROP VIEW IF EXISTS pool_monitoring_summary CASCADE;
+CREATE OR REPLACE VIEW pool_monitoring_summary 
+WITH (security_invoker = true) AS
 SELECT
   pc.id AS pool_config_id,
   pc.user_id,
@@ -330,3 +330,50 @@ SELECT
   ) AS last_reading_at
 FROM pool_configurations pc
 WHERE pc.is_active = TRUE;
+
+-- ------------------------------------------------------------
+-- 7. Profils utilisateurs (pour stocker le nom complet, etc.)
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS public.profiles (
+  id              UUID PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+  full_name       TEXT,
+  email           TEXT,
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Index pour les profils
+CREATE INDEX IF NOT EXISTS idx_profiles_email ON public.profiles(email);
+
+-- Activer RLS pour les profils
+ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
+
+-- Politiques RLS pour les profils
+CREATE POLICY "Les utilisateurs peuvent voir leur propre profil"
+  ON public.profiles FOR SELECT
+  USING (auth.uid() = id);
+
+CREATE POLICY "Les utilisateurs peuvent modifier leur propre profil"
+  ON public.profiles FOR UPDATE
+  USING (auth.uid() = id);
+
+-- Déclencheur pour créer automatiquement le profil à l'inscription
+CREATE OR REPLACE FUNCTION public.handle_new_user()
+RETURNS TRIGGER AS $$
+BEGIN
+  INSERT INTO public.profiles (id, full_name, email)
+  VALUES (
+    NEW.id,
+    COALESCE(NEW.raw_user_meta_data->>'full_name', NEW.raw_user_meta_data->>'name', 'Utilisateur'),
+    NEW.email
+  );
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+
+DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
+CREATE TRIGGER on_auth_user_created
+  AFTER INSERT ON auth.users
+  FOR EACH ROW EXECUTE FUNCTION public.handle_new_user();
+
+GRANT SELECT ON pool_monitoring_summary TO anon, authenticated;

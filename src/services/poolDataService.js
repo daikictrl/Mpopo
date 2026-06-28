@@ -1,23 +1,25 @@
 // src/services/poolDataService.js
-// -------------------------------------------------------------------
-// NeonDB wrapper (query helper) – all DB interactions go through this file.
-// -------------------------------------------------------------------
-import { db, query } from '../lib/neon';
+import { supabase } from '../lib/supabase';
 
-// -------------------------------------------------------------------
-// Helper: get (or create) the single pool configuration record.
-// -------------------------------------------------------------------
-export async function getOrCreateActiveConfig(defaultConfig = {}) {
-  if (!db) return null;
+// Helper: get (or create) the user's active pool configuration record.
+export async function getOrCreateActiveConfig(defaultConfig = {}, userId) {
+  if (!supabase || !userId) return null;
   try {
-    // Try to fetch the existing active configuration (there should be at most one).
-    const existingRows = await query(
-      `SELECT * FROM pool_configuration WHERE is_active = true ORDER BY validated_at DESC LIMIT 1`
-    );
-    if (existingRows.length > 0) return existingRows[0];
+    // Fetch the user's active configuration.
+    const { data: existingRows, error: fetchError } = await supabase
+      .from('pool_configurations')
+      .select('*')
+      .eq('user_id', userId)
+      .eq('is_active', true)
+      .order('validated_at', { ascending: false })
+      .limit(1);
+
+    if (fetchError) throw fetchError;
+    if (existingRows && existingRows.length > 0) return existingRows[0];
 
     // No config yet – create a default one.
     const newConfig = {
+      user_id: userId,
       pool_type: defaultConfig.poolType || 'rectangulaire',
       volume_input_mode: defaultConfig.volumeInputMode || 'dimensions',
       length_m: defaultConfig.length || 8.0,
@@ -27,67 +29,51 @@ export async function getOrCreateActiveConfig(defaultConfig = {}) {
       is_active: true,
       validated_at: new Date().toISOString()
     };
-    const inserted = await query(
-      `INSERT INTO pool_configuration (pool_type, volume_input_mode, length_m, width_m, depth_m, volume_m3, is_active, validated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
-      [
-        newConfig.pool_type,
-        newConfig.volume_input_mode,
-        newConfig.length_m,
-        newConfig.width_m,
-        newConfig.depth_m,
-        newConfig.volume_m3,
-        newConfig.is_active,
-        newConfig.validated_at
-      ]
-    );
-    return inserted[0];
+
+    const { data: insertedRows, error: insertError } = await supabase
+      .from('pool_configurations')
+      .insert(newConfig)
+      .select();
+
+    if (insertError) throw insertError;
+    return insertedRows ? insertedRows[0] : null;
   } catch (err) {
     console.error('Error in getOrCreateActiveConfig:', err.message);
     return null;
   }
 }
 
-// -------------------------------------------------------------------
-// Update the (single) active configuration.
-// -------------------------------------------------------------------
+// Update the active configuration.
 export async function updateActiveConfig(configId, configDetails) {
-  if (!db || !configId) return null;
+  if (!supabase || !configId) return null;
   try {
-    const updated = await query(
-      `UPDATE pool_configuration SET
-         pool_type = $1,
-         volume_input_mode = $2,
-         length_m = $3,
-         width_m = $4,
-         depth_m = $5,
-         volume_m3 = $6,
-         validated_at = $7
-       WHERE id = $8
-       RETURNING *`,
-      [
-        configDetails.poolType,
-        configDetails.volumeInputMode,
-        configDetails.length,
-        configDetails.poolType === 'circulaire' ? null : configDetails.width,
-        configDetails.depth,
-        configDetails.poolVolume,
-        new Date().toISOString(),
-        configId
-      ]
-    );
-    return updated[0];
+    const updatedDetails = {
+      pool_type: configDetails.poolType,
+      volume_input_mode: configDetails.volumeInputMode,
+      length_m: configDetails.length,
+      width_m: configDetails.poolType === 'circulaire' ? null : configDetails.width,
+      depth_m: configDetails.depth,
+      volume_m3: configDetails.poolVolume,
+      validated_at: new Date().toISOString()
+    };
+
+    const { data: updatedRows, error } = await supabase
+      .from('pool_configurations')
+      .update(updatedDetails)
+      .eq('id', configId)
+      .select();
+
+    if (error) throw error;
+    return updatedRows ? updatedRows[0] : null;
   } catch (err) {
     console.error('Error in updateActiveConfig:', err.message);
     return null;
   }
 }
 
-// -------------------------------------------------------------------
 // Save a telemetry reading.
-// -------------------------------------------------------------------
 export async function saveTelemetryReading(configId, telemetry, connectionMode) {
-  if (!db || !configId) return null;
+  if (!supabase || !configId) return null;
   try {
     const reading = {
       pool_config_id: configId,
@@ -99,32 +85,23 @@ export async function saveTelemetryReading(configId, telemetry, connectionMode) 
       water_level_status: telemetry.niveau_eau || 'OK',
       connection_mode: connectionMode || 'DISCONNECTED'
     };
-    const inserted = await query(
-      `INSERT INTO telemetry_readings (pool_config_id, recorded_at, temperature_c, ph, turbidity_ntu, tds_ppm, water_level_status, connection_mode)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
-      [
-        reading.pool_config_id,
-        reading.recorded_at,
-        reading.temperature_c,
-        reading.ph,
-        reading.turbidity_ntu,
-        reading.tds_ppm,
-        reading.water_level_status,
-        reading.connection_mode
-      ]
-    );
-    return inserted[0];
+
+    const { data: insertedRows, error } = await supabase
+      .from('telemetry_readings')
+      .insert(reading)
+      .select();
+
+    if (error) throw error;
+    return insertedRows ? insertedRows[0] : null;
   } catch (err) {
     console.error('Error in saveTelemetryReading:', err.message);
     return null;
   }
 }
 
-// -------------------------------------------------------------------
 // Save a water analysis snapshot (Gemini response).
-// -------------------------------------------------------------------
 export async function saveWaterAnalysis(configId, telemetry, poolVolume, depth, reason, aiSummary) {
-  if (!db || !configId) return null;
+  if (!supabase || !configId) return null;
   try {
     const analysis = {
       pool_config_id: configId,
@@ -139,35 +116,23 @@ export async function saveWaterAnalysis(configId, telemetry, poolVolume, depth, 
       volume_m3: poolVolume,
       ai_summary: aiSummary
     };
-    const inserted = await query(
-      `INSERT INTO water_analyses (pool_config_id, analyzed_at, reason, ph, temperature_c, turbidity_ntu, tds_ppm, water_level_m, water_level_status, volume_m3, ai_summary)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
-      [
-        analysis.pool_config_id,
-        analysis.analyzed_at,
-        analysis.reason,
-        analysis.ph,
-        analysis.temperature_c,
-        analysis.turbidity_ntu,
-        analysis.tds_ppm,
-        analysis.water_level_m,
-        analysis.water_level_status,
-        analysis.volume_m3,
-        analysis.ai_summary
-      ]
-    );
-    return inserted[0];
+
+    const { data: insertedRows, error } = await supabase
+      .from('water_analyses')
+      .insert(analysis)
+      .select();
+
+    if (error) throw error;
+    return insertedRows ? insertedRows[0] : null;
   } catch (err) {
     console.error('Error in saveWaterAnalysis:', err.message);
     return null;
   }
 }
 
-// -------------------------------------------------------------------
 // Save a dosage calculation.
-// -------------------------------------------------------------------
 export async function saveDosageCalculation(configId, poolVolume, depth, telemetry, doses, notes = '') {
-  if (!db || !configId) return null;
+  if (!supabase || !configId) return null;
   try {
     const dosage = {
       pool_config_id: configId,
@@ -184,62 +149,48 @@ export async function saveDosageCalculation(configId, poolVolume, depth, telemet
       algicide_l: doses.algicide || 0,
       notes: notes || ''
     };
-    const inserted = await query(
-      `INSERT INTO dosage_calculations (pool_config_id, calculated_at, pool_volume_m3, water_level_m, telemetry_ph, telemetry_turbidity, telemetry_temperature_c, chlore_g, ph_plus_g, ph_minus_g, floculant_l, algicide_l, notes)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
-      [
-        dosage.pool_config_id,
-        dosage.calculated_at,
-        dosage.pool_volume_m3,
-        dosage.water_level_m,
-        dosage.telemetry_ph,
-        dosage.telemetry_turbidity,
-        dosage.telemetry_temperature_c,
-        dosage.chlore_g,
-        dosage.ph_plus_g,
-        dosage.ph_minus_g,
-        dosage.floculant_l,
-        dosage.algicide_l,
-        dosage.notes
-      ]
-    );
-    return inserted[0];
+
+    const { data: insertedRows, error } = await supabase
+      .from('dosage_calculations')
+      .insert(dosage)
+      .select();
+
+    if (error) throw error;
+    return insertedRows ? insertedRows[0] : null;
   } catch (err) {
     console.error('Error in saveDosageCalculation:', err.message);
     return null;
   }
 }
 
-// -------------------------------------------------------------------
 // Save a system event log.
-// -------------------------------------------------------------------
 export async function saveSystemEvent(configId, eventType, message, metadata = {}) {
-  if (!db) return null;
+  if (!supabase) return null;
   try {
     const event = {
       pool_config_id: configId || null,
       event_at: new Date().toISOString(),
       event_type: eventType || 'info',
       message: message || '',
-      metadata: JSON.stringify(metadata || {})
+      metadata: metadata || {}
     };
-    const inserted = await query(
-      `INSERT INTO system_events (pool_config_id, event_at, event_type, message, metadata)
-       VALUES ($1,$2,$3,$4,$5) RETURNING *`,
-      [event.pool_config_id, event.event_at, event.event_type, event.message, event.metadata]
-    );
-    return inserted[0];
+
+    const { data: insertedRows, error } = await supabase
+      .from('system_events')
+      .insert(event)
+      .select();
+
+    if (error) throw error;
+    return insertedRows ? insertedRows[0] : null;
   } catch (err) {
     console.error('Error in saveSystemEvent:', err.message);
     return null;
   }
 }
 
-// -------------------------------------------------------------------
 // Save a pump activity log.
-// -------------------------------------------------------------------
 export async function savePumpActivity(configId, pumpName, action, triggerMode, durationSec, telemetry) {
-  if (!db || !configId) return null;
+  if (!supabase || !configId) return null;
   try {
     const log = {
       pool_config_id: configId,
@@ -252,59 +203,67 @@ export async function savePumpActivity(configId, pumpName, action, triggerMode, 
       water_level_status: telemetry.niveau_eau || 'OK',
       logged_at: new Date().toISOString()
     };
-    const inserted = await query(
-      `INSERT INTO pump_activity_log (pool_config_id, pump_name, action, trigger_mode, duration_sec, telemetry_ph, telemetry_turbidity, water_level_status, logged_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
-      [
-        log.pool_config_id,
-        log.pump_name,
-        log.action,
-        log.trigger_mode,
-        log.duration_sec,
-        log.telemetry_ph,
-        log.telemetry_turbidity,
-        log.water_level_status,
-        log.logged_at
-      ]
-    );
-    return inserted[0];
+
+    const { data: insertedRows, error } = await supabase
+      .from('pump_activity_log')
+      .insert(log)
+      .select();
+
+    if (error) throw error;
+    return insertedRows ? insertedRows[0] : null;
   } catch (err) {
     console.error('Error in savePumpActivity:', err.message);
     return null;
   }
 }
 
-// -------------------------------------------------------------------
 // Fetch complete pool history (analyses, dosages, telemetry, summary).
-// -------------------------------------------------------------------
 export async function getPoolHistory(configId) {
-  if (!db || !configId) {
+  if (!supabase || !configId) {
     return { analyses: [], dosages: [], telemetry: [], summary: null };
   }
   try {
-    // Analyses
-    const analyses = await query(
-      `SELECT * FROM water_analyses WHERE pool_config_id = $1 ORDER BY analyzed_at DESC LIMIT 30`,
-      [configId]
-    );
-    // Dosages
-    const dosages = await query(
-      `SELECT * FROM dosage_calculations WHERE pool_config_id = $1 ORDER BY calculated_at DESC LIMIT 30`,
-      [configId]
-    );
-    // Telemetry
-    const telemetry = await query(
-      `SELECT * FROM telemetry_readings WHERE pool_config_id = $1 ORDER BY recorded_at DESC LIMIT 50`,
-      [configId]
-    );
-    // Summary (single row)
-    const summaryRows = await query(
-      `SELECT * FROM pool_monitoring_summary WHERE pool_config_id = $1 LIMIT 1`,
-      [configId]
-    );
-    const summary = summaryRows.length > 0 ? summaryRows[0] : null;
+    // Fetch water analyses
+    const { data: analyses, error: errAnalyses } = await supabase
+      .from('water_analyses')
+      .select('*')
+      .eq('pool_config_id', configId)
+      .order('analyzed_at', { ascending: false })
+      .limit(30);
 
-    // Map DB rows to the shape expected by HistoryPanel
+    if (errAnalyses) throw errAnalyses;
+
+    // Fetch dosage calculations
+    const { data: dosages, error: errDosages } = await supabase
+      .from('dosage_calculations')
+      .select('*')
+      .eq('pool_config_id', configId)
+      .order('calculated_at', { ascending: false })
+      .limit(30);
+
+    if (errDosages) throw errDosages;
+
+    // Fetch telemetry readings
+    const { data: telemetry, error: errTelemetry } = await supabase
+      .from('telemetry_readings')
+      .select('*')
+      .eq('pool_config_id', configId)
+      .order('recorded_at', { ascending: false })
+      .limit(50);
+
+    if (errTelemetry) throw errTelemetry;
+
+    // Fetch consolidated summary view
+    const { data: summaryRows, error: errSummary } = await supabase
+      .from('pool_monitoring_summary')
+      .select('*')
+      .eq('pool_config_id', configId)
+      .limit(1);
+
+    if (errSummary) throw errSummary;
+    const summary = summaryRows && summaryRows.length > 0 ? summaryRows[0] : null;
+
+    // Format analyses for display
     const formattedAnalyses = (analyses || []).map(a => ({
       id: a.id,
       reason: a.reason,

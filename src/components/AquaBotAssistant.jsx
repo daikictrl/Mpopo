@@ -38,17 +38,6 @@ export default function AquaBotAssistant({
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages]);
 
-  // Retrieve and clean all API keys from environment variables
-  const getApiKeys = () => {
-    const key = import.meta.env.GEMINI_API_KEY;
-    const bkp = import.meta.env.GEMINI_API_KEY_BKP || import.meta.env.GEMINI_API_KEY_BACKUP;
-    const clean = (k) => k ? k.replace(/['"]/g, '').trim() : '';
-    const keys = [];
-    if (clean(key)) keys.push(clean(key));
-    if (clean(bkp) && clean(bkp) !== clean(key)) keys.push(clean(bkp));
-    return keys;
-  };
-
   const handleSendMessage = async (textToSend) => {
     const trimmedText = textToSend ? textToSend.trim() : inputText.trim();
     if (!trimmedText || isTyping) return;
@@ -71,55 +60,21 @@ export default function AquaBotAssistant({
     const shouldSaveAnalysis = /analys|diagnost/i.test(trimmedText);
 
     try {
-      const apiKeys = getApiKeys();
-      if (apiKeys.length === 0) {
-        throw new Error("Clé API Gemini non configurée. Veuillez ajouter GEMINI_API_KEY dans votre fichier .env.");
+      const openRouterKey = import.meta.env.VITE_OPENROUTER_API_KEY
+        ? import.meta.env.VITE_OPENROUTER_API_KEY.replace(/['"]/g, '').trim()
+        : '';
+
+      if (!openRouterKey) {
+        throw new Error("Clé API OpenRouter non configurée. Veuillez ajouter VITE_OPENROUTER_API_KEY dans votre fichier .env.");
       }
 
-      // Format messages history for Gemini API (roles must alternate between 'user' and 'model')
-      const chatHistory = [];
-      const rawMessages = messages
-        .concat(userMsg)
-        .filter(msg => msg.text && !msg.text.startsWith("Erreur :"));
-
-      for (const msg of rawMessages) {
-        const role = msg.sender === 'user' ? 'user' : 'model';
-        if (chatHistory.length === 0) {
-          if (role === 'user') {
-            chatHistory.push({ role, parts: [{ text: msg.text }] });
-          }
-        } else {
-          const lastEntry = chatHistory[chatHistory.length - 1];
-          if (lastEntry.role !== role) {
-            chatHistory.push({ role, parts: [{ text: msg.text }] });
-          } else {
-            lastEntry.parts[0].text += "\n" + msg.text;
-          }
-        }
-      }
-
-      let responseText = "";
-      let success = false;
-      const candidates = [
-        { version: 'v1beta', model: 'gemini-2.5-flash' },
-        { version: 'v1beta', model: 'gemini-2.0-flash' },
-        { version: 'v1beta', model: 'gemini-2.5-pro' }
-      ];
-
-      let firstError = null;
-
-      // Try each API key in order
-      for (const key of apiKeys) {
-        // Try each candidate model configuration
-        for (const candidate of candidates) {
-          try {
-            const bodyPayload = {
-              contents: chatHistory
-            };
-            
-            const systemText = `Tu es Karl, un assistant virtuel intelligent expert dans la gestion des piscines et le traitement chimique de l'eau.
-` + `Tu es intégré dans un système de contrôle connecté avec télémétrie en temps réel (ESP32) et historique Neon.
-` + `Voici les données de télémétrie actuelles :
+      // Format messages history for OpenAI format (OpenRouter expects this)
+      const chatHistory = [
+        {
+          role: "system",
+          content: `Tu es Karl, un assistant virtuel intelligent expert dans la gestion des piscines et le traitement chimique de l'eau.
+Tu es intégré dans un système de contrôle connecté avec télémétrie en temps réel (ESP32) et historique Supabase.
+Voici les données de télémétrie actuelles :
 - pH : ${telemetry.ph?.toFixed(2) || 'N/A'} (valeur idéale: 7.2 - 7.6)
 - Température : ${telemetry.temperature?.toFixed(1) || 'N/A'} °C
 - Turbidité : ${telemetry.turbidity?.toFixed(2) || 'N/A'} NTU (idéal < 0.5 NTU, l'eau devient trouble au-delà)
@@ -152,69 +107,54 @@ Voici le catalogue complet des produits de traitement de la piscine que tu dois 
 8. Produits spécifiques :
    - Anti-calcaire, Anti-métaux, Anti-mousse, Hivernage, Nettoyant filtre, Détartrant filtre
 
-Historique sauvegardé (Neon) pour le suivi de la piscine :
+Historique sauvegardé (Supabase) pour le suivi de la piscine :
 ${karlHistoryContext || 'Aucun historique disponible pour le moment.'}
 
 Directives de réponse :
 1. Réponds toujours en français de manière fluide, claire et encourageante.
 2. Reste concis, précis et professionnel. Évite les trop longs discours théoriques.
-3. Utilise l'historique Neon pour commenter l'évolution de la piscine (tendances pH, turbidité, analyses passées).
+3. Utilise l'historique Supabase pour commenter l'évolution de la piscine (tendances pH, turbidité, analyses passées).
 4. Si l'utilisateur te demande d'analyser l'eau ou de faire un diagnostic, fais-le et donne les dosages exacts requis selon le volume d'eau fourni (${poolVolume?.toFixed(1) || '30'} m³) en choisissant les produits les plus adaptés du catalogue.
 5. Pour les analyses, Karl doit enregistrer le diagnostic dans la base de données.
-6. Explique clairement mais de manière synthétique les étapes à suivre.`;
-
-            if (candidate.version === 'v1beta') {
-              bodyPayload.systemInstruction = {
-                parts: [{ text: systemText }]
-              };
-            } else {
-              // For v1 endpoints, prepend systemText to the first user message in contents to avoid payload schema errors
-              const modifiedContents = chatHistory.map((c, i) => {
-                if (c.role === 'user' && !chatHistory.slice(0, i).some(item => item.role === 'user')) {
-                  return {
-                    ...c,
-                    parts: [{ text: `${systemText}\n\nMessage de l'utilisateur: ${c.parts[0].text}` }]
-                  };
-                }
-                return c;
-              });
-              bodyPayload.contents = modifiedContents;
-            }
-
-            const res = await fetch(
-              `https://generativelanguage.googleapis.com/${candidate.version}/models/${candidate.model}:generateContent?key=${key}`,
-              {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                },
-                body: JSON.stringify(bodyPayload)
-              }
-            );
-
-            if (!res.ok) {
-              const errData = await res.json().catch(() => ({}));
-              throw new Error(errData?.error?.message || `HTTP ${res.status}`);
-            }
-
-            const data = await res.json();
-            const textOut = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-            if (textOut) {
-              responseText = textOut;
-              success = true;
-              break;
-            } else {
-              throw new Error("Format de réponse Gemini invalide.");
-            }
-          } catch (err) {
-            console.warn(`Clé ${key.substring(0, 8)}... - Modèle ${candidate.model} (${candidate.version}) a échoué:`, err.message);
-            if (!firstError) firstError = err;
-          }
+6. Explique clairement mais de manière synthétique les étapes à suivre.`
         }
-        if (success) break;
+      ];
+
+      const rawMessages = messages
+        .concat(userMsg)
+        .filter(msg => msg.text && !msg.text.startsWith("Erreur :"));
+
+      for (const msg of rawMessages) {
+        chatHistory.push({
+          role: msg.sender === 'user' ? 'user' : 'assistant',
+          content: msg.text
+        });
       }
 
-      if (success) {
+      const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${openRouterKey}`,
+          "HTTP-Referer": window.location.origin,
+          "X-Title": "Mpopo Pool Dashboard"
+        },
+        body: JSON.stringify({
+          model: "google/gemini-2.5-flash", // We use Gemini 2.5 Flash via OpenRouter
+          messages: chatHistory,
+          max_tokens: 1000
+        })
+      });
+
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData?.error?.message || `HTTP ${res.status}`);
+      }
+
+      const data = await res.json();
+      const responseText = data?.choices?.[0]?.message?.content;
+
+      if (responseText) {
         setMessages(prev => [...prev, {
           id: Date.now() + 1,
           sender: 'bot',
@@ -228,11 +168,11 @@ Directives de réponse :
           });
         }
       } else {
-        throw firstError || new Error("Impossible de générer une réponse avec les clés API configurées.");
+        throw new Error("Format de réponse OpenRouter invalide.");
       }
 
     } catch (error) {
-      console.error("Gemini API Error:", error);
+      console.error("OpenRouter API Error:", error);
       setErrorMsg(error.message);
       setMessages(prev => [...prev, {
         id: Date.now() + 1,
@@ -298,18 +238,18 @@ Directives de réponse :
     });
   };
 
-  const keysCount = getApiKeys().length;
+  const hasOpenRouterKey = !!(import.meta.env.VITE_OPENROUTER_API_KEY ? import.meta.env.VITE_OPENROUTER_API_KEY.trim() : '');
 
   return (
     <div className="glass-card" style={{ maxWidth: '750px', margin: '0 auto' }}>
       <div className="glass-card-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
         <h3 className="glass-card-title">
           <Bot size={18} className="logo-icon" />
-          Assistant IA Karl — Gemini 2.5 Flash
+          Assistant IA Karl — OpenRouter
         </h3>
         <span style={{ fontSize: '11px', color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: '4px' }}>
-          <span style={{ width: '6px', height: '6px', borderRadius: '50%', background: keysCount > 0 ? 'var(--color-emerald)' : 'var(--color-rose)' }}></span>
-          {keysCount > 0 ? `${keysCount} Clé(s) API Activée(s)` : 'API Non Configurée'}
+          <span style={{ width: '6px', height: '6px', borderRadius: '50%', background: hasOpenRouterKey ? 'var(--color-emerald)' : 'var(--color-rose)' }}></span>
+          {hasOpenRouterKey ? 'OpenRouter Activé' : 'API Non Configurée'}
         </span>
       </div>
 
